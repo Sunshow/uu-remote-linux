@@ -1,7 +1,7 @@
 use super::{desktop::{Frame,FrameSink},input::{Input,Viewport},session::Session,shortcuts::{self,Shortcut,ShortcutRouter}};
 use sdl2::{event::{Event,WindowEvent},mouse::MouseButton,pixels::PixelFormatEnum,rect::Rect};
 #[derive(Debug)] enum Command { Files, Type }
-pub struct Window {cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
+pub struct Window {wl_kbd:WaylandKbd,cursor:super::cursor::Display,canvas:sdl2::render::Canvas<sdl2::video::Window>, events:sdl2::EventPump, _sdl:sdl2::Sdl, frame:(u32,u32), focused:bool, files:bool, mac:bool, last_window_size:(u32,u32), resize_pending_at:Option<std::time::Instant>, follow_quality_pending:bool,
     clipboard:sdl2::clipboard::ClipboardUtil, clipboard_dirty:bool, clipboard_tx:tokio::sync::mpsc::Sender<super::clipboard::ClipboardRequest>, clipboard_requests:tokio::sync::mpsc::Receiver<super::clipboard::ClipboardRequest>,
     pub last_frame:Option<Frame>, chrome:Chrome, key_router:ShortcutRouter, grab_applied:bool, routing_active:bool,
     activate_modifiers_pending:bool, release_modifiers_pending:bool, phys_mods:sdl2::keyboard::Mod, phys_keys:Vec<sdl2::keyboard::Scancode>,
@@ -78,6 +78,7 @@ impl Window {
         };
         let name=super::device_label(std::env::var("UU_VIEWER_DEVICE_NAME").ok().as_deref()).to_owned();
         let window=video.window(&format!("{name} · {}",crate::i18n::s("UU 远程 Linux 控制端","UU Remote Linux viewer")),1280,720).position_centered().resizable().build().map_err(|_|"Window creation failed")?;
+        let wl_kbd=WaylandKbd::attach(&window);
         let mut canvas=window.into_canvas().build().map_err(|_|"Renderer creation failed")?;
         // This window forwards scancodes, not SDL_TEXTINPUT. SDL enables text input by
         // default; its X11 IME path can consume keys before KeyDown/KeyUp (#149).
@@ -93,7 +94,7 @@ impl Window {
             title:crate::tr!("正在连接 {name}","Connecting to {name}"),stage:crate::i18n::s("正在连接远端设备…","Contacting the remote device…").into(),labels:Default::default(),menu_cache:None};
         let events=sdl.event_pump()?;let clipboard=video.clipboard();
         let(clipboard_tx,clipboard_requests)=tokio::sync::mpsc::channel(16);
-        Ok(Self{cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
+        Ok(Self{wl_kbd,cursor:super::cursor::Display::new(),canvas,events,_sdl:sdl,frame:(1920,1080),focused:true,files:false,mac:false,last_window_size:(1280,720),resize_pending_at:None,follow_quality_pending:false,clipboard,clipboard_dirty:true,clipboard_tx,clipboard_requests,last_frame:None,chrome,key_router:ShortcutRouter::new(),grab_applied:false,routing_active:false,activate_modifiers_pending:false,release_modifiers_pending:false,phys_mods:sdl2::keyboard::Mod::NOMOD,phys_keys:Vec::new(),held_avoid_left:Vec::new(),deferred_events:Vec::new(),replay_job:None})
     }
     pub fn clipboard_bridge(&self)->super::clipboard::Bridge{super::clipboard::Bridge::sdl(self.clipboard_tx.clone())}
     pub fn set_mac(&mut self,mac:bool){
@@ -196,7 +197,7 @@ impl Window {
         self.canvas.window_mut().set_keyboard_grab(want);
         self.grab_applied=want;
         self.events.pump_events();
-        let events=poll_events(&mut self.events);
+        let events=self.wl_kbd.poll_events(&mut self.events,self.key_router.keymap());
         if ok {
             let (retained,phys_mods)=open_physical_state_with_keys(&self.phys_keys,self.phys_mods,&self.deferred_events,self.key_router.keymap());
             self.deferred_events.extend(filter_replay_events_with_avoid(op,held_avoid,tap_avoid,&retained,phys_mods,events));
@@ -230,7 +231,7 @@ impl Window {
         let Some(mut job)=self.replay_job.take() else {return false};
         match job.stage {
             ReplayStage::Wait(until)=>{
-                let events=poll_events(&mut self.events);
+                let events=self.wl_kbd.poll_events(&mut self.events,self.key_router.keymap());
                 self.deferred_events.extend(events);
                 self.deferred_events=coalesce_repeat_events(std::mem::take(&mut self.deferred_events));
                 if self.deferred_cancels_replay() {
@@ -277,7 +278,7 @@ impl Window {
         let viewport=self.viewport();
         let mut redraw=false;
         let mut events=std::mem::take(&mut self.deferred_events);
-        events.extend(poll_events(&mut self.events));
+        events.extend(self.wl_kbd.poll_events(&mut self.events,self.key_router.keymap()));
         let events=coalesce_repeat_events(events);
         let mut messages=Vec::new();
         if std::mem::take(&mut self.release_modifiers_pending) {
@@ -735,6 +736,515 @@ fn poll_events(_pump:&mut sdl2::EventPump)->Vec<Event>{
         if sdl2_event_type(unsafe{raw.type_}) {events.push(Event::from_ll(raw));}
     }
 }
+
+const WL_KBD_ENTER:u8=1;
+const WL_KBD_LEAVE:u8=2;
+const WL_KBD_MODS:u8=3;
+const WL_KBD_KEY:u8=4;
+const WL_KBD_ENTER_KEY:u8=5;
+const WL_KBD_SYNC:u8=6;
+const WL_MOD_ALTGR:u8=16;
+
+#[repr(C)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+struct WlKbdEv {
+    kind:u8,
+    arg:u8,
+    code:u16,
+}
+
+#[derive(Clone,Debug)]
+enum WlStep {
+    Enter{evdevs:Vec<u16>,depressed:u8},
+    Leave,
+    Mods(u8),
+    Key{evdev:u16,down:bool},
+    Sync{focused:bool,depressed:u8,has_mods:bool},
+}
+
+fn wl_depressed_mask_for_eff(eff:sdl2::keyboard::Scancode)->u8{
+    use sdl2::keyboard::Scancode as S;
+    match eff {
+        S::LCtrl|S::RCtrl=>shortcuts::MOD_CTRL,
+        S::LAlt=>shortcuts::MOD_ALT,
+        S::RAlt=>shortcuts::MOD_ALT|WL_MOD_ALTGR,
+        S::LShift|S::RShift=>shortcuts::MOD_SHIFT,
+        S::LGui|S::RGui=>shortcuts::MOD_SUPER,
+        _=>0,
+    }
+}
+
+fn parse_wl_steps(raw:&[WlKbdEv],mut running_depressed:u8)->Vec<WlStep>{
+    let mut out=Vec::with_capacity(raw.len());
+    let mut i=0;
+    while i<raw.len() {
+        match raw[i].kind {
+            WL_KBD_ENTER=>{
+                i+=1;
+                let mut evdevs=Vec::new();
+                while i<raw.len() && raw[i].kind==WL_KBD_ENTER_KEY {
+                    evdevs.push(raw[i].code);
+                    i+=1;
+                }
+                let depressed=if i<raw.len() && raw[i].kind==WL_KBD_MODS {
+                    running_depressed=raw[i].arg;
+                    i+=1;
+                    running_depressed
+                } else {
+                    running_depressed
+                };
+                out.push(WlStep::Enter{evdevs,depressed});
+            }
+            WL_KBD_LEAVE=>{
+                running_depressed=0;
+                out.push(WlStep::Leave);
+                i+=1;
+            }
+            WL_KBD_MODS=>{
+                running_depressed=raw[i].arg;
+                out.push(WlStep::Mods(running_depressed));
+                i+=1;
+            }
+            WL_KBD_KEY=>{
+                out.push(WlStep::Key{evdev:raw[i].code,down:raw[i].arg!=0});
+                i+=1;
+            }
+            WL_KBD_SYNC=>{
+                running_depressed=raw[i].arg;
+                let focused=(raw[i].code&0xff)!=0;
+                let has_mods=(raw[i].code>>8)!=0;
+                out.push(WlStep::Sync{focused,depressed:running_depressed,has_mods});
+                i+=1;
+            }
+            _=>{ i+=1; }
+        }
+    }
+    out
+}
+
+struct WaylandModSanitizer {
+    phantom_sdl_down:Vec<sdl2::keyboard::Scancode>,
+    enter_delivered_down:Vec<sdl2::keyboard::Scancode>,
+    live_mod_down:Vec<sdl2::keyboard::Scancode>,
+    poisoned_sdl_mods:sdl2::keyboard::Mod,
+    pending_enter:Option<(Vec<u16>,u8)>,
+    depressed:u8,
+    focused:bool,
+    has_mods:bool,
+    last_window_id:u32,
+    last_timestamp:u32,
+}
+
+impl Default for WaylandModSanitizer {
+    fn default()->Self{
+        Self{
+            phantom_sdl_down:Vec::new(),
+            enter_delivered_down:Vec::new(),
+            live_mod_down:Vec::new(),
+            poisoned_sdl_mods:sdl2::keyboard::Mod::NOMOD,
+            pending_enter:None,
+            depressed:0,
+            focused:false,
+            has_mods:false,
+            last_window_id:0,
+            last_timestamp:0,
+        }
+    }
+}
+
+impl WaylandModSanitizer {
+    fn reset_on_leave(&mut self){
+        self.phantom_sdl_down.clear();
+        self.enter_delivered_down.clear();
+        self.live_mod_down.clear();
+        self.poisoned_sdl_mods=sdl2::keyboard::Mod::NOMOD;
+        self.pending_enter=None;
+        self.depressed=0;
+        self.focused=false;
+    }
+    fn start_enter(&mut self,evdevs:Vec<u16>,depressed:u8){
+        self.phantom_sdl_down.clear();
+        self.enter_delivered_down.clear();
+        self.live_mod_down.clear();
+        self.poisoned_sdl_mods=sdl2::keyboard::Mod::NOMOD;
+        self.depressed=depressed;
+        self.focused=true;
+        self.has_mods=true;
+        if evdevs.is_empty() {
+            self.pending_enter=None;
+        } else {
+            self.pending_enter=Some((evdevs,depressed));
+        }
+    }
+    fn active_held_mod_flags(&self,keymap:fn(sdl2::keyboard::Scancode)->i32)->sdl2::keyboard::Mod{
+        let mut flags=sdl2::keyboard::Mod::NOMOD;
+        for &sc in self.enter_delivered_down.iter().chain(self.live_mod_down.iter()) {
+            if let Some(eff)=shortcuts::mapped_modifier_for_scancode(sc,keymap) {
+                flags.insert(mod_flag_for_scancode(eff));
+            }
+        }
+        flags
+    }
+    fn apply_mods(&mut self,depressed:u8,keymap:fn(sdl2::keyboard::Scancode)->i32,out:&mut Vec<Event>){
+        self.depressed=depressed;
+        self.has_mods=true;
+        let mut idx=0;
+        while idx<self.enter_delivered_down.len() {
+            let sc=self.enter_delivered_down[idx];
+            let release=shortcuts::mapped_modifier_for_scancode(sc,keymap)
+                .is_some_and(|eff|(depressed&wl_depressed_mask_for_eff(eff))==0);
+            if release {
+                self.enter_delivered_down.remove(idx);
+                if !self.phantom_sdl_down.contains(&sc) {
+                    self.phantom_sdl_down.push(sc);
+                }
+                if let Some(eff)=shortcuts::mapped_modifier_for_scancode(sc,keymap) {
+                    self.poisoned_sdl_mods.insert(mod_flag_for_scancode(eff));
+                }
+                let keymod=self.active_held_mod_flags(keymap)&!self.poisoned_sdl_mods;
+                let keycode=sdl2::keyboard::Keycode::from_i32(keymap(sc));
+                out.push(Event::KeyUp{
+                    timestamp:self.last_timestamp,
+                    window_id:self.last_window_id,
+                    keycode,
+                    scancode:Some(sc),
+                    keymod,
+                    repeat:false,
+                });
+            } else {
+                idx+=1;
+            }
+        }
+    }
+    fn apply_sync(&mut self,focused:bool,depressed:u8,has_mods:bool,keymap:fn(sdl2::keyboard::Scancode)->i32,out:&mut Vec<Event>){
+        if !focused {
+            self.reset_on_leave();
+            return;
+        }
+        self.focused=true;
+        if has_mods {
+            self.apply_mods(depressed,keymap,out);
+            for (eff,flag) in [
+                (sdl2::keyboard::Scancode::LCtrl,sdl2::keyboard::Mod::LCTRLMOD),
+                (sdl2::keyboard::Scancode::RCtrl,sdl2::keyboard::Mod::RCTRLMOD),
+                (sdl2::keyboard::Scancode::LAlt,sdl2::keyboard::Mod::LALTMOD),
+                (sdl2::keyboard::Scancode::RAlt,sdl2::keyboard::Mod::RALTMOD),
+                (sdl2::keyboard::Scancode::LShift,sdl2::keyboard::Mod::LSHIFTMOD),
+                (sdl2::keyboard::Scancode::RShift,sdl2::keyboard::Mod::RSHIFTMOD),
+                (sdl2::keyboard::Scancode::LGui,sdl2::keyboard::Mod::LGUIMOD),
+                (sdl2::keyboard::Scancode::RGui,sdl2::keyboard::Mod::RGUIMOD),
+            ] {
+                if (depressed&wl_depressed_mask_for_eff(eff))==0 {
+                    self.poisoned_sdl_mods.insert(flag);
+                }
+            }
+        }
+    }
+    fn note_event_meta(&mut self,event:&Event){
+        match *event {
+            Event::Window{timestamp,window_id,..}
+            |Event::KeyDown{timestamp,window_id,..}
+            |Event::KeyUp{timestamp,window_id,..}
+            |Event::MouseMotion{timestamp,window_id,..}
+            |Event::MouseButtonDown{timestamp,window_id,..}
+            |Event::MouseButtonUp{timestamp,window_id,..}
+            |Event::MouseWheel{timestamp,window_id,..}=>{
+                self.last_timestamp=timestamp;
+                self.last_window_id=window_id;
+            }
+            _=>{}
+        }
+    }
+    fn sanitize_batch(
+        &mut self,
+        events:Vec<Event>,
+        wl_evs:&[WlKbdEv],
+        end_focused:bool,
+        end_depressed:u8,
+        end_has_mods:bool,
+        keymap:fn(sdl2::keyboard::Scancode)->i32,
+    )->Vec<Event>{
+        let steps=parse_wl_steps(wl_evs,self.depressed);
+        let mut cursor=0usize;
+        let mut out=Vec::with_capacity(events.len()+2);
+        let has_focus_gained=events.iter().any(|e|matches!(e,Event::Window{win_event:WindowEvent::FocusGained,..}));
+        if !has_focus_gained {
+            while let Some(step)=steps.get(cursor) {
+                match step {
+                    WlStep::Mods(m)=>{ self.apply_mods(*m,keymap,&mut out); cursor+=1; }
+                    WlStep::Sync{focused,depressed,has_mods}=>{ self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out); cursor+=1; }
+                    WlStep::Enter{evdevs,depressed}=>{ self.start_enter(evdevs.clone(),*depressed); cursor+=1; break; }
+                    _=>break,
+                }
+            }
+        }
+        for event in events {
+            self.note_event_meta(&event);
+            if let Some((ref mut rem,enter_depressed))=self.pending_enter {
+                if let Event::KeyDown{timestamp,window_id,keycode,scancode:Some(sc),mut keymod,repeat}=event {
+                    if let Some(eff)=shortcuts::mapped_modifier_for_scancode(sc,keymap) {
+                        let pos=match shortcuts::scancode_to_evdev(sc) {
+                            Some(ev)=>rem.iter().position(|&e|e==ev),
+                            None=>rem.iter().position(|&e|shortcuts::evdev_to_scancode(e).is_none()),
+                        };
+                        if let Some(pos)=pos {
+                            rem.swap_remove(pos);
+                            let done=rem.is_empty();
+                            let mask=wl_depressed_mask_for_eff(eff);
+                            let flag=mod_flag_for_scancode(eff);
+                            if (enter_depressed&mask)==0 {
+                                if !self.phantom_sdl_down.contains(&sc) {
+                                    self.phantom_sdl_down.push(sc);
+                                }
+                                self.poisoned_sdl_mods.insert(flag);
+                                if done { self.pending_enter=None; }
+                                continue;
+                            }
+                            if !self.enter_delivered_down.contains(&sc) {
+                                self.enter_delivered_down.push(sc);
+                            }
+                            self.poisoned_sdl_mods.remove(flag);
+                            keymod.remove(self.poisoned_sdl_mods);
+                            out.push(Event::KeyDown{timestamp,window_id,keycode,scancode:Some(sc),keymod,repeat});
+                            if done { self.pending_enter=None; }
+                            continue;
+                        }
+                    }
+                }
+                self.pending_enter=None;
+            }
+            match event {
+                Event::Window{win_event:WindowEvent::FocusGained,..}=>{
+                    while let Some(step)=steps.get(cursor) {
+                        cursor+=1;
+                        match step {
+                            WlStep::Mods(m)=>self.apply_mods(*m,keymap,&mut out),
+                            WlStep::Leave=>self.reset_on_leave(),
+                            WlStep::Sync{focused,depressed,has_mods}=>self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out),
+                            WlStep::Enter{evdevs,depressed}=>{
+                                self.start_enter(evdevs.clone(),*depressed);
+                                break;
+                            }
+                            WlStep::Key{..}=>{}
+                        }
+                    }
+                    out.push(event);
+                }
+                Event::Window{win_event:WindowEvent::FocusLost,..}=>{
+                    while let Some(step)=steps.get(cursor) {
+                        match step {
+                            WlStep::Enter{..}=>break,
+                            WlStep::Leave=>{ cursor+=1; break; }
+                            WlStep::Mods(m)=>{ self.apply_mods(*m,keymap,&mut out); cursor+=1; }
+                            WlStep::Sync{focused,depressed,has_mods}=>{ self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out); cursor+=1; }
+                            WlStep::Key{..}=>{ cursor+=1; }
+                        }
+                    }
+                    self.reset_on_leave();
+                    out.push(event);
+                }
+                Event::KeyDown{timestamp,window_id,keycode,scancode:Some(sc),mut keymod,mut repeat}=>{
+                    let target_ev=shortcuts::scancode_to_evdev(sc);
+                    let found=steps[cursor..].iter().take_while(|s|!matches!(s,WlStep::Enter{..}|WlStep::Leave))
+                        .position(|s|matches!(s,WlStep::Key{evdev,down:true} if target_ev.map_or(shortcuts::evdev_to_scancode(*evdev).is_none(),|e|e==*evdev)));
+                    if let Some(rel)=found {
+                        for _ in 0..=rel {
+                            match &steps[cursor] {
+                                WlStep::Mods(m)=>self.apply_mods(*m,keymap,&mut out),
+                                WlStep::Sync{focused,depressed,has_mods}=>self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out),
+                                _=>{}
+                            }
+                            cursor+=1;
+                        }
+                    }
+                    self.enter_delivered_down.retain(|&c|c!=sc);
+                    if let Some(pos)=self.phantom_sdl_down.iter().position(|&c|c==sc) {
+                        self.phantom_sdl_down.swap_remove(pos);
+                        repeat=false;
+                    }
+                    if let Some(eff)=shortcuts::mapped_modifier_for_scancode(sc,keymap) {
+                        self.poisoned_sdl_mods.remove(mod_flag_for_scancode(eff));
+                        if !self.live_mod_down.contains(&sc) {
+                            self.live_mod_down.push(sc);
+                        }
+                    }
+                    keymod.remove(self.poisoned_sdl_mods);
+                    out.push(Event::KeyDown{timestamp,window_id,keycode,scancode:Some(sc),keymod,repeat});
+                    if let Some(WlStep::Mods(m))=steps.get(cursor) {
+                        let m=*m;
+                        cursor+=1;
+                        self.apply_mods(m,keymap,&mut out);
+                    }
+                }
+                Event::KeyUp{timestamp,window_id,keycode,scancode:Some(sc),mut keymod,repeat}=>{
+                    let target_ev=shortcuts::scancode_to_evdev(sc);
+                    let found=steps[cursor..].iter().take_while(|s|!matches!(s,WlStep::Enter{..}|WlStep::Leave))
+                        .position(|s|matches!(s,WlStep::Key{evdev,down:false} if target_ev.map_or(shortcuts::evdev_to_scancode(*evdev).is_none(),|e|e==*evdev)));
+                    if let Some(rel)=found {
+                        for _ in 0..=rel {
+                            match &steps[cursor] {
+                                WlStep::Mods(m)=>self.apply_mods(*m,keymap,&mut out),
+                                WlStep::Sync{focused,depressed,has_mods}=>self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out),
+                                _=>{}
+                            }
+                            cursor+=1;
+                        }
+                    }
+                    self.live_mod_down.retain(|&c|c!=sc);
+                    let was_phantom=if let Some(pos)=self.phantom_sdl_down.iter().position(|&c|c==sc) {
+                        self.phantom_sdl_down.swap_remove(pos);
+                        true
+                    } else {
+                        false
+                    };
+                    if !was_phantom {
+                        self.enter_delivered_down.retain(|&c|c!=sc);
+                        keymod.remove(self.poisoned_sdl_mods);
+                        out.push(Event::KeyUp{timestamp,window_id,keycode,scancode:Some(sc),keymod,repeat});
+                    }
+                    if found.is_some() {
+                        if let Some(WlStep::Mods(m))=steps.get(cursor) {
+                            let m=*m;
+                            cursor+=1;
+                            self.apply_mods(m,keymap,&mut out);
+                        }
+                    }
+                }
+                other=>out.push(other),
+            }
+        }
+        while let Some(step)=steps.get(cursor) {
+            cursor+=1;
+            match step {
+                WlStep::Mods(m)=>self.apply_mods(*m,keymap,&mut out),
+                WlStep::Leave=>self.reset_on_leave(),
+                WlStep::Enter{evdevs,depressed}=>self.start_enter(evdevs.clone(),*depressed),
+                WlStep::Sync{focused,depressed,has_mods}=>self.apply_sync(*focused,*depressed,*has_mods,keymap,&mut out),
+                WlStep::Key{..}=>{}
+            }
+        }
+        if wl_evs.is_empty() && end_has_mods && !end_focused && self.focused {
+            self.reset_on_leave();
+        } else if end_has_mods {
+            self.focused=end_focused;
+            self.depressed=end_depressed;
+            self.has_mods=true;
+        }
+        out
+    }
+}
+
+#[cfg(target_os="linux")]
+enum UuWlKbd {}
+
+#[cfg(target_os="linux")]
+extern "C" {
+    fn uu_viewer_wayland_kbd_create(wl_display:*mut libc::c_void)->*mut UuWlKbd;
+    fn uu_viewer_wayland_kbd_destroy(kbd:*mut UuWlKbd);
+    fn uu_viewer_wayland_kbd_drain(
+        kbd:*mut UuWlKbd,
+        out:*mut WlKbdEv,
+        cap:usize,
+        out_focused:*mut u8,
+        out_depressed:*mut u8,
+        out_has_mods:*mut u8,
+    )->usize;
+    fn SDL_GetWindowWMInfo(window:*mut sdl2::sys::SDL_Window,info:*mut SdlSysWmInfo)->u32;
+}
+
+#[cfg(target_os="linux")]
+#[repr(C)]
+struct SdlSysWmInfo {
+    version:sdl2::sys::SDL_version,
+    subsystem:u32,
+    info:[*mut libc::c_void;16],
+}
+
+#[cfg(target_os="linux")]
+const SDL_SYSWM_WAYLAND_SUBSYSTEM:u32=6;
+
+#[cfg(target_os="linux")]
+fn sdl_wayland_display(window:&sdl2::video::Window)->Option<*mut libc::c_void>{
+    // SAFETY: `SdlSysWmInfo` provides >= 64 bytes of pointer-aligned union storage matching SDL2's ABI.
+    unsafe {
+        let mut info:SdlSysWmInfo=std::mem::zeroed();
+        sdl2::sys::SDL_GetVersion(&mut info.version);
+        if SDL_GetWindowWMInfo(window.raw(),&mut info)==0 || info.subsystem!=SDL_SYSWM_WAYLAND_SUBSYSTEM {
+            return None;
+        }
+        (!info.info[0].is_null()).then_some(info.info[0])
+    }
+}
+
+struct WaylandKbd {
+    #[cfg(target_os="linux")]
+    raw:Option<std::ptr::NonNull<UuWlKbd>>,
+    sanitizer:WaylandModSanitizer,
+}
+
+impl WaylandKbd {
+    fn attach(window:&sdl2::video::Window)->Self{
+        #[cfg(target_os="linux")]
+        {
+            let raw=sdl_wayland_display(window).and_then(|display|{
+                // SAFETY: `display` is SDL's active `wl_display *`; `WaylandKbd` is dropped before `canvas`/`_sdl`.
+                let ptr=unsafe{uu_viewer_wayland_kbd_create(display)};
+                std::ptr::NonNull::new(ptr)
+            });
+            if raw.is_some() {
+                log::debug!("Wayland keyboard state observer attached");
+            }
+            Self{raw,sanitizer:WaylandModSanitizer::default()}
+        }
+        #[cfg(not(target_os="linux"))]
+        {
+            let _=window;
+            Self{sanitizer:WaylandModSanitizer::default()}
+        }
+    }
+    fn clear_poisoned_sdl_modstate(&self){
+        let clear=self.sanitizer.poisoned_sdl_mods;
+        if clear.is_empty() { return; }
+        // SAFETY: SDL events are initialized on this thread; `SDL_Keymod` is a repr(u32) C enum.
+        unsafe {
+            const _:()=assert!(std::mem::size_of::<sdl2::sys::SDL_Keymod>()==std::mem::size_of::<u32>());
+            let raw_cur=std::mem::transmute::<sdl2::sys::SDL_Keymod,u32>(sdl2::sys::SDL_GetModState());
+            let clean=raw_cur&!u32::from(clear.bits());
+            if clean!=raw_cur {
+                sdl2::sys::SDL_SetModState(std::mem::transmute::<u32,sdl2::sys::SDL_Keymod>(clean));
+            }
+        }
+    }
+    fn poll_events(&mut self,pump:&mut sdl2::EventPump,keymap:fn(sdl2::keyboard::Scancode)->i32)->Vec<Event>{
+        let events=poll_events(pump);
+        #[cfg(target_os="linux")]
+        if let Some(raw)=self.raw {
+            let mut buf=[WlKbdEv::default();512];
+            let (mut focused,mut depressed,mut has_mods)=(0u8,0u8,0u8);
+            // SAFETY: `raw` is valid and accessed only on the main SDL thread.
+            let n=unsafe{uu_viewer_wayland_kbd_drain(raw.as_ptr(),buf.as_mut_ptr(),buf.len(),&mut focused,&mut depressed,&mut has_mods)};
+            if events.is_empty() && n==0 {
+                self.clear_poisoned_sdl_modstate();
+                return events;
+            }
+            let out=self.sanitizer.sanitize_batch(events,&buf[..n],focused!=0,depressed,has_mods!=0,keymap);
+            self.clear_poisoned_sdl_modstate();
+            return out;
+        }
+        let _=keymap;
+        events
+    }
+}
+
+#[cfg(target_os="linux")]
+impl Drop for WaylandKbd {
+    fn drop(&mut self){
+        if let Some(raw)=self.raw.take() {
+            // SAFETY: `WaylandKbd` is the first field of `Window`, so SDL's `wl_display` is still alive.
+            unsafe{uu_viewer_wayland_kbd_destroy(raw.as_ptr())};
+        }
+    }
+}
 /// The values of sdl2-sys 0.37 `SDL_EventType`.
 fn sdl2_event_type(t:u32)->bool{
     matches!(t,0|0x100..=0x107|0x150|0x200|0x201|0x300..=0x305|0x400..=0x403|0x600..=0x607|0x650..=0x659|0x700..=0x702
@@ -750,7 +1260,7 @@ pub async fn loading<T>(window:Option<&mut Window>,stage:&str,fut:impl std::futu
     loop {tokio::select!{
         value=&mut fut=>return Ok(value),
         _=tick.tick()=>{
-            for event in poll_events(&mut window.events) {
+            for event in window.wl_kbd.poll_events(&mut window.events,window.key_router.keymap()) {
                 if matches!(event,Event::Quit{..}|Event::Window{win_event:WindowEvent::Close,..}) {return Err("Viewer window closed".into())}
                 let _=window.chrome_event(&event);
             }
@@ -3111,6 +3621,178 @@ async fn pump_type_job(job: &mut TypeJob, session: &mut Session, window: &mut Wi
             serde_json::json!({"action":"kbd_release","key":0}),
         ]);
         assert!(mac.release_all().is_empty());
+    }
+
+    #[test] fn wayland_sanitizer_drops_phantom_enter_super_and_keeps_plain_digits_clean(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        use serde_json::json;
+        let km=shortcuts::us_keycode_for_scancode;
+        let mut san=WaylandModSanitizer::default();
+
+        // Hyprland sends stale [125 (LGui), 126 (RGui)] in wl_keyboard.enter while mods_depressed = 0.
+        let wl_enter=[
+            WlKbdEv{kind:WL_KBD_ENTER,arg:0,code:0},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:125},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:126},
+            WlKbdEv{kind:WL_KBD_MODS,arg:0,code:0},
+        ];
+        let sdl_enter=vec![
+            Event::Window{timestamp:1,window_id:7,win_event:WindowEvent::FocusGained},
+            Event::KeyDown{timestamp:1,window_id:7,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:7,keycode:None,scancode:Some(S::RGui),keymod:M::LGUIMOD|M::RGUIMOD,repeat:false},
+        ];
+        let clean_enter=san.sanitize_batch(sdl_enter,&wl_enter,true,0,true,km);
+        assert_eq!(clean_enter.len(),1);
+        assert!(matches!(clean_enter[0],Event::Window{win_event:WindowEvent::FocusGained,..}));
+        assert_eq!(san.poisoned_sdl_mods,M::LGUIMOD|M::RGUIMOD);
+
+        // Plain digit 1 pressed before SDL modstate could be reset must be stripped to NOMOD and sent remotely, not replayed as Super+1.
+        let wl_digit=[
+            WlKbdEv{kind:WL_KBD_KEY,arg:1,code:2},
+            WlKbdEv{kind:WL_KBD_KEY,arg:0,code:2},
+        ];
+        let sdl_digit=vec![
+            Event::KeyDown{timestamp:2,window_id:7,keycode:None,scancode:Some(S::Num1),keymod:M::LGUIMOD|M::RGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:3,window_id:7,keycode:None,scancode:Some(S::Num1),keymod:M::LGUIMOD|M::RGUIMOD,repeat:false},
+        ];
+        let clean_digit=san.sanitize_batch(sdl_digit,&wl_digit,true,0,true,km);
+        let mut router=ShortcutRouter::new();
+        router.set_keymap(km);
+        let local=vec![Shortcut::parse("Super+1").unwrap(),Shortcut::parse("Super+2").unwrap()];
+        let mut input=Input::new(false);
+        input.set_mac(true);
+        let mut out=Vec::new();
+        let mut replayed=Vec::new();
+        for ev in &clean_digit {
+            match ev {
+                Event::KeyDown{scancode:Some(c),keymod,repeat,..}=>{
+                    assert_eq!(*keymod,M::NOMOD);
+                    router.handle_key_down_op(*c,*keymod,*repeat,true,&local,&[],&mut input,&mut out,&mut |op|{replayed.push(op.chord());true});
+                }
+                Event::KeyUp{scancode:Some(c),keymod,..}=>{
+                    assert_eq!(*keymod,M::NOMOD);
+                    router.handle_key_up_with_mod_op(*c,*keymod,true,true,&mut input,&mut out,&mut |op|{replayed.push(op.chord());true});
+                }
+                _=>{}
+            }
+        }
+        assert!(replayed.is_empty());
+        let k1=super::super::input::mac_keycode(S::Num1 as i32).unwrap();
+        assert_eq!(out,vec![
+            json!({"action":"kbd_press","key":k1}),
+            json!({"action":"kbd_release","key":k1}),
+        ]);
+
+        // Genuine physical Super_L + 2: SDL marks LGui as repeat=true because phantom enter left keystate[LGui]=1,
+        // and still carries RGUIMOD from phantom 126. Sanitizer must clear repeat and keep RGUIMOD stripped.
+        let wl_chord=[
+            WlKbdEv{kind:WL_KBD_KEY,arg:1,code:125},
+            WlKbdEv{kind:WL_KBD_MODS,arg:shortcuts::MOD_SUPER,code:0},
+            WlKbdEv{kind:WL_KBD_KEY,arg:1,code:3},
+        ];
+        let sdl_chord=vec![
+            Event::KeyDown{timestamp:4,window_id:7,keycode:None,scancode:Some(S::LGui),keymod:M::LGUIMOD|M::RGUIMOD,repeat:true},
+            Event::KeyDown{timestamp:5,window_id:7,keycode:None,scancode:Some(S::Num2),keymod:M::LGUIMOD|M::RGUIMOD,repeat:false},
+        ];
+        let clean_chord=san.sanitize_batch(sdl_chord,&wl_chord,true,shortcuts::MOD_SUPER,true,km);
+        let mut phys_keys=Vec::new();
+        let mut phys_mods=M::NOMOD;
+        out.clear();
+        for ev in &clean_chord {
+            step_phys_state_with_keymap(&mut phys_keys,&mut phys_mods,ev,km);
+            if let Event::KeyDown{scancode:Some(c),keymod,repeat,..}=ev {
+                assert!(!*repeat);
+                assert_eq!(*keymod,M::LGUIMOD);
+                router.handle_key_down_op(*c,*keymod,*repeat,true,&local,&[],&mut input,&mut out,&mut |op|{replayed.push(op.chord());true});
+            }
+        }
+        assert_eq!(avoid_left_for_physical_state(&phys_keys,phys_mods),shortcuts::MOD_SUPER);
+        assert_eq!(replayed,vec![Shortcut::parse("Super+2").unwrap()]);
+        assert!(out.is_empty());
+
+        // FocusLost triggers SDL_ResetKeyboard() releasing both real LGui and untouched phantom RGui; RGui KeyUp is dropped.
+        let wl_leave=[WlKbdEv{kind:WL_KBD_LEAVE,arg:0,code:0}];
+        let sdl_leave=vec![
+            Event::KeyUp{timestamp:6,window_id:7,keycode:None,scancode:Some(S::LGui),keymod:M::RGUIMOD,repeat:false},
+            Event::KeyUp{timestamp:6,window_id:7,keycode:None,scancode:Some(S::RGui),keymod:M::NOMOD,repeat:false},
+            Event::Window{timestamp:6,window_id:7,win_event:WindowEvent::FocusLost},
+        ];
+        let clean_leave=san.sanitize_batch(sdl_leave,&wl_leave,false,0,true,km);
+        assert_eq!(clean_leave.len(),2);
+        assert!(matches!(clean_leave[0],Event::KeyUp{scancode:Some(S::LGui),keymod,..} if keymod==M::NOMOD));
+        assert!(matches!(clean_leave[1],Event::Window{win_event:WindowEvent::FocusLost,..}));
+    }
+
+    #[test] fn wayland_sanitizer_releases_phantom_twin_when_real_super_held_across_focus_releases(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        let km=shortcuts::us_keycode_for_scancode;
+        let mut san=WaylandModSanitizer::default();
+
+        // User switches back to viewer workspace with Super+1, so physical 125 (LGui) is genuinely
+        // held at enter (mods_depressed = MOD_SUPER) while 126 (RGui) is a phantom m_pressed twin.
+        let wl_enter=[
+            WlKbdEv{kind:WL_KBD_ENTER,arg:0,code:0},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:126},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:125},
+            WlKbdEv{kind:WL_KBD_MODS,arg:shortcuts::MOD_SUPER,code:0},
+        ];
+        let sdl_enter=vec![
+            Event::Window{timestamp:10,window_id:3,win_event:WindowEvent::FocusGained},
+            Event::KeyDown{timestamp:10,window_id:3,keycode:None,scancode:Some(S::RGui),keymod:M::RGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:10,window_id:3,keycode:None,scancode:Some(S::LGui),keymod:M::RGUIMOD|M::LGUIMOD,repeat:false},
+        ];
+        let mut phys_keys=Vec::new();
+        let mut phys_mods=M::NOMOD;
+        for ev in san.sanitize_batch(sdl_enter,&wl_enter,true,shortcuts::MOD_SUPER,true,km) {
+            step_phys_state_with_keymap(&mut phys_keys,&mut phys_mods,&ev,km);
+        }
+        assert_eq!(phys_keys,vec![S::RGui,S::LGui]);
+
+        // User releases physical 125 and taps 3 in the same poll; 126 never gets a wl_keyboard.key release.
+        let wl_rel=[
+            WlKbdEv{kind:WL_KBD_KEY,arg:0,code:125},
+            WlKbdEv{kind:WL_KBD_MODS,arg:0,code:0},
+            WlKbdEv{kind:WL_KBD_KEY,arg:1,code:4},
+        ];
+        let sdl_rel=vec![
+            Event::KeyUp{timestamp:11,window_id:3,keycode:None,scancode:Some(S::LGui),keymod:M::RGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:12,window_id:3,keycode:None,scancode:Some(S::Num3),keymod:M::RGUIMOD,repeat:false},
+        ];
+        let clean_rel=san.sanitize_batch(sdl_rel,&wl_rel,true,0,true,km);
+        assert_eq!(clean_rel.len(),3);
+        assert!(matches!(clean_rel[0],Event::KeyUp{scancode:Some(S::LGui),..}));
+        assert!(matches!(clean_rel[1],Event::KeyUp{scancode:Some(S::RGui),keymod:M::NOMOD,..}));
+        assert!(matches!(clean_rel[2],Event::KeyDown{scancode:Some(S::Num3),keymod:M::NOMOD,..}));
+        for ev in &clean_rel {
+            step_phys_state_with_keymap(&mut phys_keys,&mut phys_mods,ev,km);
+        }
+        assert_eq!(phys_keys,vec![S::Num3]);
+        assert_eq!(phys_mods,M::NOMOD);
+    }
+
+    #[test] fn wayland_sanitizer_preserves_altgr_mod5_and_remapped_capslock_super(){
+        use sdl2::keyboard::{Mod as M,Scancode as S};
+        fn caps_super_km(code:S)->i32{
+            if code==S::CapsLock { shortcuts::us_keycode_for_scancode(S::LGui) }
+            else { shortcuts::us_keycode_for_scancode(code) }
+        }
+        let mut san=WaylandModSanitizer::default();
+        // CapsLock (evdev 58, mapped to LGui) is phantom while RAlt (evdev 100, XKB Mod5) is genuinely held.
+        let wl_enter=[
+            WlKbdEv{kind:WL_KBD_ENTER,arg:0,code:0},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:58},
+            WlKbdEv{kind:WL_KBD_ENTER_KEY,arg:1,code:100},
+            WlKbdEv{kind:WL_KBD_MODS,arg:WL_MOD_ALTGR,code:0},
+        ];
+        let sdl_enter=vec![
+            Event::Window{timestamp:1,window_id:1,win_event:WindowEvent::FocusGained},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::CapsLock),keymod:M::LGUIMOD,repeat:false},
+            Event::KeyDown{timestamp:1,window_id:1,keycode:None,scancode:Some(S::RAlt),keymod:M::LGUIMOD|M::RALTMOD,repeat:false},
+        ];
+        let out=san.sanitize_batch(sdl_enter,&wl_enter,true,WL_MOD_ALTGR,true,caps_super_km);
+        assert_eq!(out.len(),2);
+        assert!(matches!(out[1],Event::KeyDown{scancode:Some(S::RAlt),keymod,..} if keymod==M::RALTMOD));
+        assert_eq!(san.poisoned_sdl_mods,M::LGUIMOD);
     }
 }
 

@@ -5,6 +5,7 @@
    Wayland headers and X11-only sessions keep working. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -51,7 +52,7 @@ struct vk_api {
 static struct vk_api api;
 static int api_ready;
 static pthread_mutex_t api_lock = PTHREAD_MUTEX_INITIALIZER;
-static const struct wl_interface *registry_iface, *seat_iface;
+static const struct wl_interface *registry_iface, *seat_iface, *kbd_iface;
 static struct wl_interface vk_iface;
 static struct wl_interface manager_iface;
 static const struct wl_interface *manager_types[2];
@@ -80,6 +81,7 @@ static int load_api(void) {
 #undef LOAD
     registry_iface = dlsym(api.lib, "wl_registry_interface");
     seat_iface = dlsym(api.lib, "wl_seat_interface");
+    kbd_iface = dlsym(api.lib, "wl_keyboard_interface");
     if (!registry_iface || !seat_iface) goto fail;
     static const struct wl_interface *vk_keymap_types[] = {NULL, NULL, NULL, NULL};
     static const struct wl_interface *vk_key_types[] = {NULL, NULL, NULL, NULL};
@@ -130,6 +132,8 @@ static uint32_t now_ms(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
+struct xkb_context;
+struct xkb_keymap;
 struct xkb_sym_api {
     void *lib;
     uint32_t (*from_name)(const char *, int);
@@ -137,6 +141,11 @@ struct xkb_sym_api {
     uint32_t (*to_upper)(uint32_t);
     uint32_t (*to_utf32)(uint32_t);
     uint32_t (*utf32_to_keysym)(uint32_t);
+    struct xkb_context *(*context_new)(int);
+    void (*context_unref)(struct xkb_context *);
+    struct xkb_keymap *(*keymap_new_from_string)(struct xkb_context *, const char *, int, int);
+    void (*keymap_unref)(struct xkb_keymap *);
+    uint32_t (*keymap_mod_get_index)(struct xkb_keymap *, const char *);
 };
 static struct xkb_sym_api xkb_api;
 static int xkb_api_ready;
@@ -161,12 +170,17 @@ static int load_xkb_api(void) {
     LOAD_XKB(to_utf32, "xkb_keysym_to_utf32");
     LOAD_XKB(utf32_to_keysym, "xkb_utf32_to_keysym");
 #undef LOAD_XKB
+    *(void **)(&xkb_api.context_new) = dlsym(xkb_api.lib, "xkb_context_new");
+    *(void **)(&xkb_api.context_unref) = dlsym(xkb_api.lib, "xkb_context_unref");
+    *(void **)(&xkb_api.keymap_new_from_string) = dlsym(xkb_api.lib, "xkb_keymap_new_from_string");
+    *(void **)(&xkb_api.keymap_unref) = dlsym(xkb_api.lib, "xkb_keymap_unref");
+    *(void **)(&xkb_api.keymap_mod_get_index) = dlsym(xkb_api.lib, "xkb_keymap_mod_get_index");
     xkb_api_ready = 1;
     pthread_mutex_unlock(&api_lock);
     return 1;
 fail:
     dlclose(xkb_api.lib);
-    xkb_api.lib = NULL;
+    memset(&xkb_api, 0, sizeof(xkb_api));
     xkb_api_ready = 1;
     pthread_mutex_unlock(&api_lock);
     return 0;
@@ -437,4 +451,279 @@ void uu_viewer_keyboard_release_all(void) {
     for (unsigned i = 0; i < MAX_HELD_VK; i++) {
         if (targets[i].display) (void)release_held_slot(&targets[i]);
     }
+}
+
+/* Read-only wl_keyboard observer attached to SDL's own wl_display. Some Wayland compositors
+   (notably Hyprland when an input-method keyboard grab becomes active before key release) can
+   leave stale modifier keycodes in their pressed-key array sent on wl_keyboard.enter while
+   wl_keyboard.modifiers correctly reports mods_depressed = 0; SDL2 presses enter modifier keys
+   and ignores non-virtual wl_keyboard.modifiers clears, leaving KMOD_LGUI/RGUI stuck. Observing
+   the authoritative wl_keyboard events on SDL's display lets the viewer drop phantom enter keys
+   and reconcile SDL modifier state in lockstep. */
+struct wl_array {
+    size_t size;
+    size_t alloc;
+    void *data;
+};
+struct wl_seat_listener {
+    void (*capabilities)(void *data, struct wl_proxy *seat, uint32_t capabilities);
+    void (*name)(void *data, struct wl_proxy *seat, const char *name);
+};
+struct wl_keyboard_listener {
+    void (*keymap)(void *data, struct wl_proxy *kbd, uint32_t format, int32_t fd, uint32_t size);
+    void (*enter)(void *data, struct wl_proxy *kbd, uint32_t serial, struct wl_proxy *surface, struct wl_array *keys);
+    void (*leave)(void *data, struct wl_proxy *kbd, uint32_t serial, struct wl_proxy *surface);
+    void (*key)(void *data, struct wl_proxy *kbd, uint32_t serial, uint32_t time, uint32_t key, uint32_t state);
+    void (*modifiers)(void *data, struct wl_proxy *kbd, uint32_t serial, uint32_t mods_depressed,
+                      uint32_t mods_latched, uint32_t mods_locked, uint32_t group);
+    void (*repeat_info)(void *data, struct wl_proxy *kbd, int32_t rate, int32_t delay);
+};
+struct uu_wl_kbd_ev {
+    uint8_t kind;   /* 1=enter, 2=leave, 3=mods, 4=key, 5=enter_key, 6=sync */
+    uint8_t arg;    /* kind 3/6: depressed mask (CTRL=1, ALT=2, SHIFT=4, SUPER=8, MOD5=16); kind 4: 1=down, 0=up */
+    uint16_t code;  /* kind 4/5: evdev keycode; kind 6: focused | (has_mods << 8) */
+};
+#define UU_WL_KBD_RING_CAP 512u
+struct uu_wl_kbd {
+    struct wl_display *display;
+    struct wl_registry *registry;
+    struct wl_proxy *seat;
+    struct wl_proxy *kbd;
+    struct xkb_context *xkb_ctx;
+    uint32_t seat_name;
+    uint32_t seat_ver;
+    uint32_t idx_ctrl, idx_alt, idx_shift, idx_super, idx_mod5;
+    uint8_t focused;
+    uint8_t depressed;
+    uint8_t has_mods;
+    struct uu_wl_kbd_ev ring[UU_WL_KBD_RING_CAP];
+    size_t len;
+};
+
+static void push_wl_ev(struct uu_wl_kbd *k, uint8_t kind, uint8_t arg, uint16_t code) {
+    if (k->len < UU_WL_KBD_RING_CAP) {
+        k->ring[k->len++] = (struct uu_wl_kbd_ev){kind, arg, code};
+    } else {
+        uint16_t state = (uint16_t)k->focused | ((uint16_t)k->has_mods << 8);
+        k->ring[0] = (struct uu_wl_kbd_ev){6u, k->depressed, state};
+        k->len = 1u;
+    }
+}
+
+static void destroy_obs_kbd(struct uu_wl_kbd *k) {
+    if (!k->kbd) return;
+    if (k->seat_ver >= 3u)
+        api.marshal_flags(k->kbd, 0u /* WL_KEYBOARD_RELEASE */, NULL, k->seat_ver, 1u /* WL_MARSHAL_FLAG_DESTROY */);
+    else
+        api.destroy_proxy(k->kbd);
+    k->kbd = NULL;
+}
+
+static void destroy_obs_seat(struct uu_wl_kbd *k) {
+    destroy_obs_kbd(k);
+    if (!k->seat) return;
+    if (k->seat_ver >= 5u)
+        api.marshal_flags(k->seat, 3u /* WL_SEAT_RELEASE */, NULL, k->seat_ver, 1u /* WL_MARSHAL_FLAG_DESTROY */);
+    else
+        api.destroy_proxy(k->seat);
+    k->seat = NULL;
+    k->seat_name = 0;
+    k->seat_ver = 0;
+}
+
+static void obs_kbd_keymap(void *data, struct wl_proxy *kbd, uint32_t format, int32_t fd, uint32_t size) {
+    (void)kbd;
+    struct uu_wl_kbd *k = data;
+    if (fd < 0) return;
+    if (k && format == 1u && size > 0u && size <= (2u << 20) && k->xkb_ctx &&
+        xkb_api.keymap_new_from_string && xkb_api.keymap_unref && xkb_api.keymap_mod_get_index) {
+        char *buf = malloc((size_t)size + 1u);
+        if (buf) {
+            size_t got = 0;
+            while (got < (size_t)size) {
+                ssize_t r = pread(fd, buf + got, (size_t)size - got, (off_t)got);
+                if (r < 0 && errno == ESPIPE) r = read(fd, buf + got, (size_t)size - got);
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            if (got > 0) {
+                buf[got] = '\0';
+                struct xkb_keymap *km = xkb_api.keymap_new_from_string(k->xkb_ctx, buf, 1, 0);
+                if (km) {
+                    k->idx_shift = xkb_api.keymap_mod_get_index(km, "Shift");
+                    k->idx_ctrl = xkb_api.keymap_mod_get_index(km, "Control");
+                    k->idx_alt = xkb_api.keymap_mod_get_index(km, "Mod1");
+                    k->idx_super = xkb_api.keymap_mod_get_index(km, "Mod4");
+                    k->idx_mod5 = xkb_api.keymap_mod_get_index(km, "Mod5");
+                    xkb_api.keymap_unref(km);
+                }
+            }
+            free(buf);
+        }
+    }
+    close(fd);
+}
+
+static void obs_kbd_enter(void *data, struct wl_proxy *kbd, uint32_t serial,
+                          struct wl_proxy *surface, struct wl_array *keys) {
+    (void)kbd; (void)serial; (void)surface;
+    struct uu_wl_kbd *k = data;
+    if (!k) return;
+    k->focused = 1u;
+    push_wl_ev(k, 1u, 0u, 0u);
+    if (keys && keys->data && keys->size >= sizeof(uint32_t)) {
+        size_t n = keys->size / sizeof(uint32_t);
+        const uint32_t *arr = (const uint32_t *)keys->data;
+        for (size_t i = 0; i < n; i++) {
+            if (arr[i] <= 0xffffu) push_wl_ev(k, 5u, 1u, (uint16_t)arr[i]);
+        }
+    }
+}
+
+static void obs_kbd_leave(void *data, struct wl_proxy *kbd, uint32_t serial, struct wl_proxy *surface) {
+    (void)kbd; (void)serial; (void)surface;
+    struct uu_wl_kbd *k = data;
+    if (!k) return;
+    k->focused = 0u;
+    k->depressed = 0u;
+    k->has_mods = 1u;
+    push_wl_ev(k, 2u, 0u, 0u);
+}
+
+static void obs_kbd_key(void *data, struct wl_proxy *kbd, uint32_t serial,
+                        uint32_t time, uint32_t key, uint32_t state) {
+    (void)kbd; (void)serial; (void)time;
+    struct uu_wl_kbd *k = data;
+    if (!k) return;
+    push_wl_ev(k, 4u, state ? 1u : 0u, key <= 0xffffu ? (uint16_t)key : 0xffffu);
+}
+
+static void obs_kbd_modifiers(void *data, struct wl_proxy *kbd, uint32_t serial, uint32_t mods_depressed,
+                              uint32_t mods_latched, uint32_t mods_locked, uint32_t group) {
+    (void)kbd; (void)serial; (void)mods_latched; (void)mods_locked; (void)group;
+    struct uu_wl_kbd *k = data;
+    if (!k) return;
+    uint8_t mask = 0u;
+    if (k->idx_ctrl < 32u && (mods_depressed & (1u << k->idx_ctrl))) mask |= 1u;
+    if (k->idx_alt < 32u && (mods_depressed & (1u << k->idx_alt))) mask |= 2u;
+    if (k->idx_shift < 32u && (mods_depressed & (1u << k->idx_shift))) mask |= 4u;
+    if (k->idx_super < 32u && (mods_depressed & (1u << k->idx_super))) mask |= 8u;
+    if (k->idx_mod5 < 32u && (mods_depressed & (1u << k->idx_mod5))) mask |= 16u;
+    k->depressed = mask;
+    k->has_mods = 1u;
+    push_wl_ev(k, 3u, mask, 0u);
+}
+
+static void obs_kbd_repeat_info(void *data, struct wl_proxy *kbd, int32_t rate, int32_t delay) {
+    (void)data; (void)kbd; (void)rate; (void)delay;
+}
+
+static const struct wl_keyboard_listener obs_kbd_listener = {
+    obs_kbd_keymap, obs_kbd_enter, obs_kbd_leave, obs_kbd_key, obs_kbd_modifiers, obs_kbd_repeat_info,
+};
+
+static void obs_seat_caps(void *data, struct wl_proxy *seat, uint32_t caps) {
+    (void)seat;
+    struct uu_wl_kbd *k = data;
+    if (!k || !k->seat) return;
+    if (caps & 2u /* WL_SEAT_CAPABILITY_KEYBOARD */) {
+        if (!k->kbd) {
+            k->kbd = api.marshal_flags(k->seat, 1u /* WL_SEAT_GET_KEYBOARD */, kbd_iface, k->seat_ver, 0, NULL);
+            if (k->kbd) (void)api.add_listener(k->kbd, (void (**)(void))&obs_kbd_listener, k);
+        }
+    } else if (k->kbd) {
+        destroy_obs_kbd(k);
+        k->focused = 0u;
+        k->depressed = 0u;
+    }
+}
+
+static void obs_seat_name(void *data, struct wl_proxy *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+static const struct wl_seat_listener obs_seat_listener = {obs_seat_caps, obs_seat_name};
+
+static void obs_reg_global(void *data, struct wl_registry *registry, uint32_t name,
+                           const char *interface, uint32_t version) {
+    struct uu_wl_kbd *k = data;
+    if (!k || !interface || k->seat || strcmp(interface, "wl_seat") != 0) return;
+    uint32_t ver = version < 5u ? version : 5u;
+    if (!ver) ver = 1u;
+    k->seat = api.marshal_flags((struct wl_proxy *)registry, 0u, seat_iface, ver, 0,
+                                name, "wl_seat", ver, NULL);
+    if (!k->seat) return;
+    k->seat_name = name;
+    k->seat_ver = ver;
+    (void)api.add_listener(k->seat, (void (**)(void))&obs_seat_listener, k);
+}
+
+static void obs_reg_remove(void *data, struct wl_registry *registry, uint32_t name) {
+    (void)registry;
+    struct uu_wl_kbd *k = data;
+    if (!k || !k->seat || k->seat_name != name) return;
+    destroy_obs_seat(k);
+    k->focused = 0u;
+    k->depressed = 0u;
+}
+
+static const struct wl_registry_listener obs_reg_listener = {obs_reg_global, obs_reg_remove};
+
+void uu_viewer_wayland_kbd_destroy(struct uu_wl_kbd *k) {
+    if (!k) return;
+    destroy_obs_seat(k);
+    if (k->registry) {
+        api.destroy_proxy((struct wl_proxy *)k->registry);
+        k->registry = NULL;
+    }
+    if (k->display) (void)api.flush(k->display);
+    if (k->xkb_ctx && xkb_api.context_unref) {
+        xkb_api.context_unref(k->xkb_ctx);
+        k->xkb_ctx = NULL;
+    }
+    free(k);
+}
+
+struct uu_wl_kbd *uu_viewer_wayland_kbd_create(void *wl_display) {
+    if (!wl_display || !load_api() || !kbd_iface) return NULL;
+    struct uu_wl_kbd *k = calloc(1u, sizeof(*k));
+    if (!k) return NULL;
+    k->display = wl_display;
+    k->idx_shift = 0u;
+    k->idx_ctrl = 2u;
+    k->idx_alt = 3u;
+    k->idx_super = 6u;
+    k->idx_mod5 = 7u;
+    if (load_xkb_api() && xkb_api.context_new)
+        k->xkb_ctx = xkb_api.context_new(0);
+    k->registry = api.marshal_flags((struct wl_proxy *)k->display, 1u, registry_iface, 1u, 0, NULL);
+    if (!k->registry ||
+        api.add_listener((struct wl_proxy *)k->registry, (void (**)(void))&obs_reg_listener, k) < 0 ||
+        api.roundtrip(k->display) < 0 || !k->seat ||
+        api.roundtrip(k->display) < 0) {
+        uu_viewer_wayland_kbd_destroy(k);
+        return NULL;
+    }
+    return k;
+}
+
+size_t uu_viewer_wayland_kbd_drain(struct uu_wl_kbd *k, struct uu_wl_kbd_ev *out, size_t cap,
+                                   uint8_t *out_focused, uint8_t *out_depressed, uint8_t *out_has_mods) {
+    if (!k) return 0;
+    if (out_focused) *out_focused = k->focused;
+    if (out_depressed) *out_depressed = k->depressed;
+    if (out_has_mods) *out_has_mods = k->has_mods;
+    size_t n = k->len;
+    k->len = 0;
+    if (!out || cap == 0 || n == 0) return 0;
+    if (n <= cap) {
+        memcpy(out, k->ring, n * sizeof(k->ring[0]));
+        return n;
+    }
+    out[0] = (struct uu_wl_kbd_ev){6u, k->depressed, (uint16_t)k->focused | ((uint16_t)k->has_mods << 8)};
+    return 1u;
 }

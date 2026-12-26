@@ -579,7 +579,7 @@ fn symbol_from_token(token: &str) -> Option<(i32, Option<Scancode>)> {
     builtin.or_else(|| xkb_symbol_from_name(trimmed)).map(|sym| (sym, None))
 }
 
-fn evdev_to_scancode(evdev: u16) -> Option<Scancode> {
+pub fn evdev_to_scancode(evdev: u16) -> Option<Scancode> {
     match evdev {
         29 => return Some(Scancode::LCtrl),
         42 => return Some(Scancode::LShift),
